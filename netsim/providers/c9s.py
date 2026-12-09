@@ -31,6 +31,13 @@ def kubernetes_name(name: str) -> str:
   k_name = re.sub('[^a-z0-9-]+','-',name.lower()).strip('-')
   return 'clab-' + k_name if k_name[:1].isdigit() else k_name
 
+"""
+The name of the Kubernetes Service that clabernetes creates for an SSH-managed node: the node name in
+Kubernetes form, in the lab namespace (c9s-<lab>). The name assumes the cluster domain cluster.local
+"""
+def service_name(node_name: str, topology: Box) -> str:
+  return f'{kubernetes_name(node_name)}.c9s-{kubernetes_name(topology.name)}.svc.cluster.local'
+
 def not_supported(action: str) -> typing.NoReturn:
   log.fatal(
     f'The c9s provider cannot {action} yet',
@@ -87,6 +94,8 @@ class Clabernetes(Containerlab):
 
   def node_post_transform(self, node: Box, topology: Box) -> None:
     super().node_post_transform(node,topology)
+    if self.uses_service_names(topology) and self.is_ssh_node(node,topology):
+      node.ssh_host = service_name(node.name,topology)  # Inventory and SSH connections use the Service; mgmt.ipv4 stays
     c_targets = [ item.target for item in node.get(f'{self.provider}.config_templates',[]) ]
     for item in node.get(f'{self.provider}.binds',[]):
       if item.get('target') not in RUNTIME_FILES or item.target in c_targets:
@@ -181,6 +190,16 @@ class Clabernetes(Containerlab):
     return stat_box
 
   """
+  With the ssh_service_names setting, the SSH-managed devices (the nodes that do not use the docker
+  connection) are reached with the name of the Service that clabernetes creates for them
+  """
+  def uses_service_names(self, topology: Box) -> bool:
+    return bool(topology.defaults.providers[self.provider].get('ssh_service_names',False))
+
+  def is_ssh_node(self, node: Box, topology: Box) -> bool:
+    return devices.get_node_group_var(node,'ansible_connection',topology.defaults) not in (None,'docker')
+
+  """
   The containerlab c9s runtime names the lab nodes <lab>-<node> regardless of the containerlab
   prefix, and changes the lab and node names into Kubernetes names
   """
@@ -236,6 +255,11 @@ class Clabernetes(Containerlab):
     pending = [ item for item in deploy_list if not recorded_deploy_status(node,item) ]  # netlab may have deployed some (netmiko) already
     modes = { item.get('source'): item.get('mode') for item in node.get(f'{self.provider}.config_templates',[]) }
     unsupported = [ item for item in pending if modes.get(item) not in ('sh','cp_sh','startup') ]
+    ssh_hint = [ 'SSH-managed devices need defaults.providers.c9s.ssh_service_names: true' ] \
+                 if self.is_ssh_node(node,topology) else []
+    if 'ssh_host' in node:                              # SSH-managed device: netlab's Ansible and netmiko runs deploy the other modules
+      pending = [ item for item in pending if item not in unsupported ]
+      unsupported = []
     if not unsupported:
       super().deploy_node_config(node,topology,pending)
       for item in pending:                                 # The containerlab method only logs a failed copy: count it as failed
@@ -248,7 +272,7 @@ class Clabernetes(Containerlab):
         f'The c9s provider cannot deploy the configuration of {node.name} yet ({", ".join(unsupported)})',
         category=log.FatalError,
         module='c9s',
-        more_hints=[ SUPPORTED_HINT ],
+        more_hints=[ SUPPORTED_HINT ] + ssh_hint,
         doc_url='labs/c9s/#c9s-limitations')
     for item in pending:
       append_to_list(node._deploy,'failed',item)
